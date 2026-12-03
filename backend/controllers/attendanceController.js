@@ -2,6 +2,8 @@ const Attendance = require("../models/Attendance");
 const LoginSession = require("../models/LoginSession");
 const User = require("../models/User");
 const AuditLog = require("../models/AuditLog");
+const ActivityAlert = require("../models/ActivityAlert");
+const Leave = require("../models/Leave");
 const moment = require("moment");
 const { recordHeartbeat } = require("../utils/sessionMonitor");
 const { getDistance } = require("../utils/geoUtils");
@@ -199,6 +201,43 @@ const getMyAttendance = async (req, res) => {
     }
 };
 
+// Helper: normalize an ActivityAlert into an inactivity interval with IST date key
+const formatAlertInterval = (alert) => {
+    const fromTime = alert.inactiveFrom || alert.lastHeartbeat || alert.alertTime;
+    const toTime = alert.inactiveTo || alert.resolvedAt || (alert.status === "active" ? new Date() : alert.alertTime);
+    const computedDuration = alert.inactivityDurationMinutes != null
+        ? alert.inactivityDurationMinutes
+        : Math.max(0, Math.round((new Date(toTime) - new Date(fromTime)) / 60000));
+    const dateKey = moment(fromTime).utcOffset("+05:30").format("YYYY-MM-DD");
+
+    return {
+        _id: alert._id,
+        date: dateKey,
+        inactiveFrom: fromTime,
+        inactiveTo: alert.inactiveTo || alert.resolvedAt || null,
+        durationMinutes: computedDuration,
+        status: alert.status,
+        alertType: alert.alertType,
+        resolutionReason: alert.resolutionReason || null,
+        adminNotes: alert.adminNotes || "",
+        acknowledged: Boolean(alert.acknowledged),
+    };
+};
+
+// Helper: group ActivityAlerts into a map keyed by `${userId}_${YYYY-MM-DD}`
+const buildAlertMapByUserDate = (alerts) => {
+    const map = {};
+    for (const alert of alerts) {
+        const interval = formatAlertInterval(alert);
+        const key = `${alert.user.toString()}_${interval.date}`;
+        if (!map[key]) {
+            map[key] = [];
+        }
+        map[key].push(interval);
+    }
+    return map;
+};
+
 // @desc    Get all attendance records (Admin only)
 // @route   GET /api/attendance
 // @access  Private/Admin
@@ -241,7 +280,231 @@ const getAllAttendance = async (req, res) => {
             );
         }
 
-        res.json(attendance);
+        // Attach per-day inactivity intervals & totals for each attendance record
+        const userIds = [...new Set(attendance.map((a) => a.user?._id).filter(Boolean))];
+        let alertsMap = {};
+        if (userIds.length > 0 && attendance.length > 0) {
+            const dates = attendance.map((a) => a.date).filter(Boolean).sort();
+            const minDate = dates[0];
+            const maxDate = dates[dates.length - 1];
+            const rangeStart = moment.parseZone(`${minDate}T00:00:00+05:30`).toDate();
+            const rangeEnd = moment.parseZone(`${maxDate}T23:59:59.999+05:30`).toDate();
+
+            const alerts = await ActivityAlert.find({
+                user: { $in: userIds },
+                $or: [
+                    { inactiveFrom: { $gte: rangeStart, $lte: rangeEnd } },
+                    { alertTime: { $gte: rangeStart, $lte: rangeEnd } },
+                ],
+            }).sort({ inactiveFrom: 1, alertTime: 1 });
+
+            alertsMap = buildAlertMapByUserDate(alerts);
+        }
+
+        const enriched = attendance.map((a) => {
+            const key = a.user?._id ? `${a.user._id.toString()}_${a.date}` : "";
+            const intervals = key ? (alertsMap[key] || []) : [];
+            const totalInactiveMinutes = intervals.reduce((sum, item) => sum + (item.durationMinutes || 0), 0);
+            return {
+                ...a.toObject(),
+                totalInactiveMinutes,
+                inactiveCount: intervals.length,
+                inactivityIntervals: intervals,
+            };
+        });
+
+        res.json(enriched);
+    } catch (error) {
+        res.status(500).json({ message: error.message });
+    }
+};
+
+// @desc    Get monthly employee-wise attendance & inactivity report (Admin only)
+// @route   GET /api/attendance/monthly-report
+// @access  Private/Admin
+const getMonthlyAttendanceReport = async (req, res) => {
+    try {
+        const targetMonth = req.query.month && /^\d{4}-\d{2}$/.test(req.query.month)
+            ? req.query.month
+            : moment().utcOffset("+05:30").format("YYYY-MM");
+        const { department, employee } = req.query;
+
+        const firstDayStr = `${targetMonth}-01`;
+        const monthMoment = moment(firstDayStr, "YYYY-MM-DD");
+        const daysInMonth = monthMoment.daysInMonth();
+        const lastDayStr = `${targetMonth}-${String(daysInMonth).padStart(2, "0")}`;
+        const todayStr = moment().utcOffset("+05:30").format("YYYY-MM-DD");
+
+        const rangeStart = moment.parseZone(`${firstDayStr}T00:00:00+05:30`).toDate();
+        const rangeEnd = moment.parseZone(`${lastDayStr}T23:59:59.999+05:30`).toDate();
+
+        // Build employee query (all non-admin staff, optionally filtered)
+        const empQuery = { role: { $ne: "admin" } };
+        if (employee) {
+            empQuery._id = employee;
+        }
+        if (department && department !== "All") {
+            empQuery.department = department;
+        }
+
+        const employees = await User.find(empQuery)
+            .populate("department", "name")
+            .select("name email role employeeId department designation workingSchedule status joinDate")
+            .sort({ name: 1 });
+
+        const empIds = employees.map((e) => e._id);
+
+        const [attendanceRecords, approvedLeaves, alerts] = empIds.length > 0
+            ? await Promise.all([
+                Attendance.find({
+                    user: { $in: empIds },
+                    date: { $gte: firstDayStr, $lte: lastDayStr },
+                }),
+                Leave.find({
+                    user: { $in: empIds },
+                    status: "Approved",
+                    startDate: { $lte: rangeEnd },
+                    endDate: { $gte: rangeStart },
+                }),
+                ActivityAlert.find({
+                    user: { $in: empIds },
+                    $or: [
+                        { inactiveFrom: { $gte: rangeStart, $lte: rangeEnd } },
+                        { alertTime: { $gte: rangeStart, $lte: rangeEnd } },
+                    ],
+                }).sort({ inactiveFrom: 1, alertTime: 1 }),
+            ])
+            : [[], [], []];
+
+        // Index attendance by userId_date
+        const attendanceMap = {};
+        for (const rec of attendanceRecords) {
+            attendanceMap[`${rec.user.toString()}_${rec.date}`] = rec;
+        }
+
+        // Index approved leaves by userId_date
+        const leaveMap = {};
+        for (const lv of approvedLeaves) {
+            const start = moment(lv.startDate).utcOffset("+05:30").startOf("day");
+            const end = moment(lv.endDate).utcOffset("+05:30").startOf("day");
+            const cursor = start.clone();
+            while (cursor.isSameOrBefore(end)) {
+                const dStr = cursor.format("YYYY-MM-DD");
+                if (dStr >= firstDayStr && dStr <= lastDayStr) {
+                    leaveMap[`${lv.user.toString()}_${dStr}`] = lv.leaveType || "Leave";
+                }
+                cursor.add(1, "day");
+            }
+        }
+
+        // Index inactivity intervals by userId_date
+        const alertsMap = buildAlertMapByUserDate(alerts);
+
+        // Build days header metadata
+        const daysHeader = [];
+        for (let d = 1; d <= daysInMonth; d++) {
+            const dateStr = `${targetMonth}-${String(d).padStart(2, "0")}`;
+            const m = moment(dateStr, "YYYY-MM-DD");
+            daysHeader.push({
+                day: d,
+                date: dateStr,
+                weekday: m.format("ddd"),
+                isWeekend: m.day() === 0, // Sunday
+                isToday: dateStr === todayStr,
+                isFuture: dateStr > todayStr,
+            });
+        }
+
+        // Build per-employee report
+        const report = employees.map((emp) => {
+            const uid = emp._id.toString();
+            const summary = {
+                present: 0,
+                late: 0,
+                halfDay: 0,
+                absent: 0,
+                leave: 0,
+                weekend: 0,
+                totalWorkMinutes: 0,
+                totalBreakMinutes: 0,
+                totalInactiveMinutes: 0,
+                totalInactiveAlerts: 0,
+            };
+
+            const days = daysHeader.map((dh) => {
+                const key = `${uid}_${dh.date}`;
+                const att = attendanceMap[key];
+                const leaveType = leaveMap[key] || null;
+                const intervals = alertsMap[key] || [];
+                const dayInactiveMins = intervals.reduce((sum, item) => sum + (item.durationMinutes || 0), 0);
+
+                let status;
+                if (att) {
+                    status = att.status || "Present";
+                } else if (dh.isFuture) {
+                    status = "Upcoming";
+                } else if (leaveType) {
+                    status = "Leave";
+                } else if (dh.isWeekend) {
+                    status = "Weekend";
+                } else {
+                    status = "Absent";
+                }
+
+                // Update summary counts
+                if (status === "Present") summary.present += 1;
+                else if (status === "Late") summary.late += 1;
+                else if (status === "Half-Day") summary.halfDay += 1;
+                else if (status === "Absent") summary.absent += 1;
+                else if (status === "Leave") summary.leave += 1;
+                else if (status === "Weekend") summary.weekend += 1;
+
+                if (att?.workDuration) summary.totalWorkMinutes += att.workDuration;
+                if (att?.totalBreakMinutes) summary.totalBreakMinutes += att.totalBreakMinutes;
+                summary.totalInactiveMinutes += dayInactiveMins;
+                summary.totalInactiveAlerts += intervals.length;
+
+                return {
+                    day: dh.day,
+                    date: dh.date,
+                    weekday: dh.weekday,
+                    status,
+                    attendanceId: att?._id || null,
+                    checkIn: att?.checkIn || null,
+                    checkOut: att?.checkOut || null,
+                    workDuration: att?.workDuration || 0,
+                    totalBreakMinutes: att?.totalBreakMinutes || 0,
+                    breaks: att?.breaks || [],
+                    shift: att?.shift || emp.workingSchedule?.shiftName || "General Shift",
+                    leaveType,
+                    totalInactiveMinutes: dayInactiveMins,
+                    inactiveCount: intervals.length,
+                    inactivityIntervals: intervals,
+                };
+            });
+
+            return {
+                employee: {
+                    _id: emp._id,
+                    name: emp.name,
+                    employeeId: emp.employeeId || "Staff",
+                    email: emp.email,
+                    department: emp.department?.name || "General",
+                    designation: emp.designation || "Employee",
+                },
+                summary,
+                days,
+            };
+        });
+
+        res.json({
+            month: targetMonth,
+            monthLabel: monthMoment.format("MMMM YYYY"),
+            daysInMonth,
+            today: todayStr,
+            daysHeader,
+            report,
+        });
     } catch (error) {
         res.status(500).json({ message: error.message });
     }
@@ -867,6 +1130,7 @@ module.exports = {
     getBreakStatus,
     getMyAttendance,
     getAllAttendance,
+    getMonthlyAttendanceReport,
     getAllSessions,
     requestCorrection,
     getCorrections,

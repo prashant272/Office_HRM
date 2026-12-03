@@ -16,7 +16,11 @@ import {
     X,
     Wifi,
     FileText,
-    LogOut
+    LogOut,
+    ChevronLeft,
+    ChevronRight,
+    AlertTriangle,
+    Coffee
 } from "lucide-react";
 import moment from "moment";
 import { toast } from "react-hot-toast";
@@ -24,6 +28,18 @@ import { toast } from "react-hot-toast";
 const formatIST = (dateStr) => {
     if (!dateStr) return "—";
     return moment(dateStr).utcOffset("+05:30").format("DD MMM, hh:mm A");
+};
+
+const formatISTTime = (dateStr) => {
+    if (!dateStr) return "—";
+    return moment(dateStr).utcOffset("+05:30").format("hh:mm:ss A");
+};
+
+const formatDurationShort = (mins) => {
+    if (!mins || mins <= 0) return "0m";
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return h > 0 ? `${h}h ${m}m` : `${m}m`;
 };
 
 const Attendance = () => {
@@ -75,6 +91,13 @@ const Attendance = () => {
     });
     const [editLoading, setEditLoading] = useState(false);
 
+    // Monthly Attendance & Inactivity Report State (Admin)
+    const [reportMonth, setReportMonth] = useState(moment().utcOffset("+05:30").format("YYYY-MM"));
+    const [monthlyReport, setMonthlyReport] = useState(null);
+    const [monthlyLoading, setMonthlyLoading] = useState(false);
+    const [dayDetailModal, setDayDetailModal] = useState(null); // { employee, day }
+    const [monthInactivityModal, setMonthInactivityModal] = useState(null); // { employee, summary, activeDays }
+
     const fetchData = useCallback(async () => {
         setLoading(true);
         try {
@@ -116,6 +139,32 @@ const Attendance = () => {
     useEffect(() => {
         fetchData();
     }, [fetchData]);
+
+    const fetchMonthlyReport = useCallback(async () => {
+        if (!isAdmin) return;
+        setMonthlyLoading(true);
+        try {
+            const { data } = await API.get("/attendance/monthly-report", {
+                params: {
+                    month: reportMonth,
+                    employee: filterEmployee || undefined,
+                    department: filterDepartment !== "All" ? filterDepartment : undefined,
+                },
+            });
+            setMonthlyReport(data);
+        } catch (err) {
+            console.error("Error fetching monthly report:", err);
+            toast.error("Failed to load monthly attendance report");
+        } finally {
+            setMonthlyLoading(false);
+        }
+    }, [isAdmin, reportMonth, filterEmployee, filterDepartment]);
+
+    useEffect(() => {
+        if (isAdmin && activeTab === "monthly") {
+            fetchMonthlyReport();
+        }
+    }, [isAdmin, activeTab, fetchMonthlyReport]);
 
     // Employee Punch In / Out
     const handlePunch = async (type) => {
@@ -189,6 +238,67 @@ const Attendance = () => {
         window.open(`${baseUrl}/attendance/export/csv`, "_blank");
     };
 
+    const handleExportMonthlyCSV = () => {
+        if (!monthlyReport || !monthlyReport.report?.length) {
+            toast.error("No monthly data to export");
+            return;
+        }
+        const dayHeaders = monthlyReport.daysHeader.map((d) => `${String(d.day).padStart(2, "0")} ${d.weekday}`);
+        const headers = [
+            "Employee ID",
+            "Name",
+            "Department",
+            "Present",
+            "Late",
+            "Half-Day",
+            "Absent",
+            "Leave",
+            "Total Work (Mins)",
+            "Total Inactive (Mins)",
+            ...dayHeaders,
+        ];
+        const rows = monthlyReport.report.map((row) => {
+            const dayCells = row.days.map((d) => {
+                const code =
+                    d.status === "Present"
+                        ? "P"
+                        : d.status === "Late"
+                        ? "L"
+                        : d.status === "Half-Day"
+                        ? "HD"
+                        : d.status === "Absent"
+                        ? "A"
+                        : d.status === "Leave"
+                        ? "LV"
+                        : d.status === "Weekend"
+                        ? "WO"
+                        : "-";
+                return d.totalInactiveMinutes > 0 ? `"${code} (${d.totalInactiveMinutes}m inactive)"` : code;
+            });
+            return [
+                `"${row.employee.employeeId}"`,
+                `"${row.employee.name}"`,
+                `"${row.employee.department}"`,
+                row.summary.present,
+                row.summary.late,
+                row.summary.halfDay,
+                row.summary.absent,
+                row.summary.leave,
+                row.summary.totalWorkMinutes,
+                row.summary.totalInactiveMinutes,
+                ...dayCells,
+            ].join(",");
+        });
+        const csvContent = [headers.join(","), ...rows].join("\n");
+        const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = `monthly_attendance_${monthlyReport.month}.csv`;
+        link.click();
+        URL.revokeObjectURL(url);
+    };
+
     if (loading && attendanceData.length === 0) {
         return (
             <div className="h-[70vh] flex items-center justify-center">
@@ -254,7 +364,7 @@ const Attendance = () => {
 
             {/* Admin Tabs */}
             {isAdmin && (
-                <div className="flex items-center space-x-2 border-b border-slate-200 pb-2">
+                <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
                     <button
                         onClick={() => setActiveTab("attendance")}
                         className={`px-5 py-2.5 rounded-xl text-xs font-black transition-all ${
@@ -262,6 +372,15 @@ const Attendance = () => {
                         }`}
                     >
                         Attendance Records ({attendanceData.length})
+                    </button>
+                    <button
+                        onClick={() => setActiveTab("monthly")}
+                        className={`px-5 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 ${
+                            activeTab === "monthly" ? "bg-slate-900 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
+                        }`}
+                    >
+                        <Calendar size={14} />
+                        <span>Monthly Report</span>
                     </button>
                     <button
                         onClick={() => setActiveTab("sessions")}
@@ -369,6 +488,7 @@ const Attendance = () => {
                                         <th className="py-4 px-6">Check-In (IST)</th>
                                         <th className="py-4 px-6">Check-Out (IST)</th>
                                         <th className="py-4 px-6">Duration</th>
+                                        <th className="py-4 px-6">Inactivity</th>
                                         <th className="py-4 px-6">Shift</th>
                                         <th className="py-4 px-6 text-center">Status</th>
                                         <th className="py-4 px-6 text-right">Actions</th>
@@ -394,6 +514,42 @@ const Attendance = () => {
                                                 <td className="py-4 px-6 font-semibold">{formatIST(r.checkOut)}</td>
                                                 <td className="py-4 px-6">
                                                     {r.workDuration ? `${r.workDuration} mins` : "—"}
+                                                </td>
+                                                <td className="py-4 px-6">
+                                                    {r.totalInactiveMinutes > 0 ? (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() =>
+                                                                setDayDetailModal({
+                                                                    employee: {
+                                                                        name: r.user?.name || "Staff",
+                                                                        employeeId: r.user?.employeeId || "EMP-N/A",
+                                                                        department: r.user?.department?.name || "General",
+                                                                    },
+                                                                    day: {
+                                                                        date: r.date,
+                                                                        status: r.status,
+                                                                        checkIn: r.checkIn,
+                                                                        checkOut: r.checkOut,
+                                                                        workDuration: r.workDuration || 0,
+                                                                        totalBreakMinutes: r.totalBreakMinutes || 0,
+                                                                        breaks: r.breaks || [],
+                                                                        shift: r.shift || "General Shift",
+                                                                        totalInactiveMinutes: r.totalInactiveMinutes,
+                                                                        inactiveCount: r.inactiveCount || 0,
+                                                                        inactivityIntervals: r.inactivityIntervals || [],
+                                                                    },
+                                                                })
+                                                            }
+                                                            className="px-2.5 py-1 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-black inline-flex items-center gap-1 transition-all"
+                                                            title="Click to view inactive time windows"
+                                                        >
+                                                            <AlertTriangle size={12} />
+                                                            <span>{formatDurationShort(r.totalInactiveMinutes)} ({r.inactiveCount}x)</span>
+                                                        </button>
+                                                    ) : (
+                                                        <span className="text-[11px] font-bold text-emerald-600">0m</span>
+                                                    )}
                                                 </td>
                                                 <td className="py-4 px-6 text-slate-500 text-[11px] truncate max-w-xs">
                                                     {r.shift || "General Shift"}
@@ -443,7 +599,7 @@ const Attendance = () => {
                                         ))
                                     ) : (
                                         <tr>
-                                            <td colSpan="9" className="py-12 text-center text-slate-400 font-semibold">
+                                            <td colSpan="10" className="py-12 text-center text-slate-400 font-semibold">
                                                 No attendance records match your filters.
                                             </td>
                                         </tr>
@@ -451,6 +607,314 @@ const Attendance = () => {
                                 </tbody>
                             </table>
                         </div>
+                    </div>
+                </div>
+            )}
+
+            {/* ======================================================== */}
+            {/* ADMIN TAB: MONTHLY REPORT & INACTIVITY MATRIX */}
+            {/* ======================================================== */}
+            {isAdmin && activeTab === "monthly" && (
+                <div className="space-y-6">
+                    {/* Controls Bar */}
+                    <div className="p-5 bg-white rounded-3xl border border-slate-200/80 shadow-sm flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 flex-1">
+                            <div>
+                                <label className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1">
+                                    Select Month
+                                </label>
+                                <div className="flex items-center space-x-1.5">
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            setReportMonth((prev) =>
+                                                moment(prev + "-01", "YYYY-MM-DD").subtract(1, "month").format("YYYY-MM")
+                                            )
+                                        }
+                                        className="p-2.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-slate-600 transition-all"
+                                        title="Previous Month"
+                                    >
+                                        <ChevronLeft size={16} />
+                                    </button>
+                                    <input
+                                        type="month"
+                                        value={reportMonth}
+                                        onChange={(e) => e.target.value && setReportMonth(e.target.value)}
+                                        className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold outline-none"
+                                    />
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            setReportMonth((prev) =>
+                                                moment(prev + "-01", "YYYY-MM-DD").add(1, "month").format("YYYY-MM")
+                                            )
+                                        }
+                                        className="p-2.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-slate-600 transition-all"
+                                        title="Next Month"
+                                    >
+                                        <ChevronRight size={16} />
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div>
+                                <label className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1">
+                                    Employee
+                                </label>
+                                <select
+                                    value={filterEmployee}
+                                    onChange={(e) => setFilterEmployee(e.target.value)}
+                                    className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold outline-none"
+                                >
+                                    <option value="">All Employees</option>
+                                    {employees.map((emp) => (
+                                        <option key={emp._id} value={emp._id}>
+                                            {emp.name} ({emp.employeeId || "Staff"})
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            <div>
+                                <label className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1">
+                                    Department
+                                </label>
+                                <select
+                                    value={filterDepartment}
+                                    onChange={(e) => setFilterDepartment(e.target.value)}
+                                    className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold outline-none"
+                                >
+                                    <option value="All">All Departments</option>
+                                    {departments.map((dept) => (
+                                        <option key={dept._id} value={dept._id}>
+                                            {dept.name}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                        </div>
+
+                        <button
+                            type="button"
+                            onClick={handleExportMonthlyCSV}
+                            className="px-5 py-2.5 bg-slate-900 hover:bg-black text-white rounded-xl text-xs font-black flex items-center justify-center space-x-2 shadow-sm transition-all shrink-0"
+                        >
+                            <Download size={14} />
+                            <span>Export Monthly CSV</span>
+                        </button>
+                    </div>
+
+                    {/* Legend Bar */}
+                    <div className="px-5 py-3.5 bg-white rounded-2xl border border-slate-200/80 shadow-xs flex flex-wrap items-center justify-between gap-3 text-[11px] font-bold">
+                        <div className="flex flex-wrap items-center gap-3">
+                            <span className="text-slate-400 uppercase tracking-wider text-[10px] font-black">Legend:</span>
+                            <span className="inline-flex items-center gap-1.5 text-emerald-800">
+                                <span className="w-6 h-5 rounded-md bg-emerald-100 border border-emerald-200 flex items-center justify-center font-black text-[10px]">P</span>
+                                Present
+                            </span>
+                            <span className="inline-flex items-center gap-1.5 text-amber-800">
+                                <span className="w-6 h-5 rounded-md bg-amber-100 border border-amber-200 flex items-center justify-center font-black text-[10px]">L</span>
+                                Late
+                            </span>
+                            <span className="inline-flex items-center gap-1.5 text-purple-800">
+                                <span className="w-6 h-5 rounded-md bg-purple-100 border border-purple-200 flex items-center justify-center font-black text-[10px]">HD</span>
+                                Half-Day
+                            </span>
+                            <span className="inline-flex items-center gap-1.5 text-rose-800">
+                                <span className="w-6 h-5 rounded-md bg-rose-100 border border-rose-200 flex items-center justify-center font-black text-[10px]">A</span>
+                                Absent
+                            </span>
+                            <span className="inline-flex items-center gap-1.5 text-sky-800">
+                                <span className="w-6 h-5 rounded-md bg-sky-100 border border-sky-200 flex items-center justify-center font-black text-[10px]">LV</span>
+                                Leave
+                            </span>
+                            <span className="inline-flex items-center gap-1.5 text-slate-600">
+                                <span className="w-6 h-5 rounded-md bg-slate-100 border border-slate-200 flex items-center justify-center font-black text-[10px]">WO</span>
+                                Sunday Off
+                            </span>
+                        </div>
+                        <span className="text-[11px] font-semibold text-slate-500">
+                            Click any day cell (or Inactive total) to view exact <strong className="text-slate-800">Inactivity From → To</strong> timestamps.
+                        </span>
+                    </div>
+
+                    {/* Matrix Table */}
+                    <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
+                        {monthlyLoading ? (
+                            <div className="py-16 flex items-center justify-center">
+                                <Loader2 className="animate-spin text-primary w-8 h-8" />
+                            </div>
+                        ) : monthlyReport && monthlyReport.report?.length > 0 ? (
+                            <div className="overflow-x-auto">
+                                <table className="w-full text-left text-xs border-collapse">
+                                    <thead>
+                                        <tr className="bg-slate-50 border-b border-slate-200/80 text-slate-500 font-black uppercase tracking-wider text-[10px]">
+                                            <th className="py-3.5 px-4 sticky left-0 z-20 bg-slate-50 border-r border-slate-200 min-w-[190px]">
+                                                Employee
+                                            </th>
+                                            <th className="py-3.5 px-3 text-center bg-slate-50 border-r border-slate-200 min-w-[175px]">
+                                                Month Summary
+                                            </th>
+                                            {monthlyReport.daysHeader.map((dh) => (
+                                                <th
+                                                    key={dh.date}
+                                                    className={`py-2.5 px-1.5 text-center min-w-[46px] border-r border-slate-100 ${
+                                                        dh.isToday
+                                                            ? "bg-blue-50 text-primary"
+                                                            : dh.isWeekend
+                                                            ? "bg-slate-100/70 text-slate-400"
+                                                            : ""
+                                                    }`}
+                                                >
+                                                    <div className="text-[11px] font-black">{String(dh.day).padStart(2, "0")}</div>
+                                                    <div className="text-[9px] font-bold opacity-80">{dh.weekday}</div>
+                                                </th>
+                                            ))}
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100">
+                                        {monthlyReport.report.map((row) => {
+                                            const activeInactiveDays = row.days.filter((d) => d.totalInactiveMinutes > 0);
+                                            return (
+                                                <tr key={row.employee._id} className="hover:bg-slate-50/50 transition-colors">
+                                                    {/* Sticky Employee Column */}
+                                                    <td className="py-3 px-4 sticky left-0 z-10 bg-white border-r border-slate-200">
+                                                        <span className="font-mono text-[10px] text-slate-400 block">
+                                                            {row.employee.employeeId}
+                                                        </span>
+                                                        <span className="font-black text-slate-900 text-xs block truncate max-w-[165px]">
+                                                            {row.employee.name}
+                                                        </span>
+                                                        <span className="text-[10px] text-slate-500 font-semibold block truncate max-w-[165px]">
+                                                            {row.employee.department}
+                                                        </span>
+                                                    </td>
+
+                                                    {/* Monthly Totals Column */}
+                                                    <td className="py-2.5 px-3 border-r border-slate-200 bg-slate-50/30">
+                                                        <div className="flex flex-wrap items-center justify-center gap-1 text-[10px] font-black">
+                                                            <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800" title="Present">
+                                                                P:{row.summary.present}
+                                                            </span>
+                                                            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800" title="Late">
+                                                                L:{row.summary.late}
+                                                            </span>
+                                                            <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800" title="Absent">
+                                                                A:{row.summary.absent}
+                                                            </span>
+                                                            {row.summary.halfDay > 0 && (
+                                                                <span className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-800" title="Half-Day">
+                                                                    HD:{row.summary.halfDay}
+                                                                </span>
+                                                            )}
+                                                            {row.summary.leave > 0 && (
+                                                                <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800" title="Approved Leave">
+                                                                    LV:{row.summary.leave}
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                        <div className="mt-1.5 flex items-center justify-center">
+                                                            <button
+                                                                type="button"
+                                                                onClick={() =>
+                                                                    setMonthInactivityModal({
+                                                                        employee: row.employee,
+                                                                        summary: row.summary,
+                                                                        activeDays: activeInactiveDays,
+                                                                    })
+                                                                }
+                                                                className={`px-2 py-0.5 rounded-full text-[10px] font-black border transition-all ${
+                                                                    row.summary.totalInactiveMinutes > 0
+                                                                        ? "bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200 cursor-pointer"
+                                                                        : "bg-emerald-50 text-emerald-700 border-emerald-200 cursor-pointer"
+                                                                }`}
+                                                                title="Click to see all inactive dates & times for this month"
+                                                            >
+                                                                Inactive: {formatDurationShort(row.summary.totalInactiveMinutes)}
+                                                            </button>
+                                                        </div>
+                                                    </td>
+
+                                                    {/* Daily Cells */}
+                                                    {row.days.map((d) => {
+                                                        const code =
+                                                            d.status === "Present"
+                                                                ? "P"
+                                                                : d.status === "Late"
+                                                                ? "L"
+                                                                : d.status === "Half-Day"
+                                                                ? "HD"
+                                                                : d.status === "Absent"
+                                                                ? "A"
+                                                                : d.status === "Leave"
+                                                                ? "LV"
+                                                                : d.status === "Weekend"
+                                                                ? "WO"
+                                                                : "—";
+
+                                                        const cellStyle =
+                                                            d.status === "Present"
+                                                                ? "bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200"
+                                                                : d.status === "Late"
+                                                                ? "bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200"
+                                                                : d.status === "Half-Day"
+                                                                ? "bg-purple-50 hover:bg-purple-100 text-purple-800 border-purple-200"
+                                                                : d.status === "Absent"
+                                                                ? "bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200"
+                                                                : d.status === "Leave"
+                                                                ? "bg-sky-50 hover:bg-sky-100 text-sky-700 border-sky-200"
+                                                                : d.status === "Weekend"
+                                                                ? "bg-slate-100/80 hover:bg-slate-200/70 text-slate-400 border-slate-200"
+                                                                : "bg-white text-slate-300 border-slate-100 cursor-default";
+
+                                                        const isClickable = d.status !== "Upcoming";
+
+                                                        return (
+                                                            <td key={d.date} className="p-1 text-center border-r border-slate-100 align-middle">
+                                                                <button
+                                                                    type="button"
+                                                                    disabled={!isClickable}
+                                                                    onClick={() =>
+                                                                        isClickable &&
+                                                                        setDayDetailModal({
+                                                                            employee: row.employee,
+                                                                            day: d,
+                                                                        })
+                                                                    }
+                                                                    title={
+                                                                        isClickable
+                                                                            ? `${row.employee.name} | ${d.date} (${d.status})${
+                                                                                  d.totalInactiveMinutes > 0
+                                                                                      ? ` | Inactive: ${d.totalInactiveMinutes} mins — Click for details`
+                                                                                      : " — Click for day details"
+                                                                              }`
+                                                                            : "Upcoming date"
+                                                                    }
+                                                                    className={`w-full min-h-[42px] px-1 py-1 rounded-lg border text-[10px] font-black flex flex-col items-center justify-center transition-all ${cellStyle} ${
+                                                                        d.totalInactiveMinutes > 0 ? "ring-1 ring-rose-400/70" : ""
+                                                                    }`}
+                                                                >
+                                                                    <span>{code}</span>
+                                                                    {d.totalInactiveMinutes > 0 && (
+                                                                        <span className="mt-0.5 px-1 rounded bg-rose-600 text-white text-[8px] font-black leading-tight">
+                                                                            {formatDurationShort(d.totalInactiveMinutes)}
+                                                                        </span>
+                                                                    )}
+                                                                </button>
+                                                            </td>
+                                                        );
+                                                    })}
+                                                </tr>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+                        ) : (
+                            <div className="py-12 text-center text-slate-400 font-semibold">
+                                No employee records found for this month/filter.
+                            </div>
+                        )}
                     </div>
                 </div>
             )}
@@ -1112,6 +1576,270 @@ const Attendance = () => {
                                 </button>
                             </div>
                         </form>
+                    </div>
+                </div>
+            )}
+
+            {/* Day Detail & Inactivity Breakdown Modal */}
+            {dayDetailModal && (
+                <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-md z-50 flex items-center justify-center p-4 overflow-y-auto">
+                    <div className="bg-white rounded-3xl max-w-xl w-full p-6 sm:p-8 shadow-2xl border border-slate-100 animate-in zoom-in-95 my-auto max-h-[90vh] overflow-y-auto">
+                        <div className="flex items-start justify-between gap-3 mb-5">
+                            <div>
+                                <div className="flex items-center gap-2">
+                                    <span className="text-[10px] uppercase font-black tracking-widest text-primary bg-primary/10 px-2.5 py-1 rounded-full">
+                                        Daily Attendance &amp; Inactivity
+                                    </span>
+                                    <span
+                                        className={`px-2.5 py-1 rounded-full text-[10px] font-black ${
+                                            dayDetailModal.day.status === "Present"
+                                                ? "bg-emerald-100 text-emerald-800"
+                                                : dayDetailModal.day.status === "Late"
+                                                ? "bg-amber-100 text-amber-800"
+                                                : dayDetailModal.day.status === "Half-Day"
+                                                ? "bg-purple-100 text-purple-800"
+                                                : dayDetailModal.day.status === "Leave"
+                                                ? "bg-sky-100 text-sky-800"
+                                                : dayDetailModal.day.status === "Weekend"
+                                                ? "bg-slate-100 text-slate-600"
+                                                : "bg-rose-100 text-rose-800"
+                                        }`}
+                                    >
+                                        {dayDetailModal.day.status}
+                                    </span>
+                                </div>
+                                <h3 className="text-lg font-black text-slate-900 mt-2">
+                                    {dayDetailModal.employee.name}
+                                </h3>
+                                <p className="text-xs text-slate-500 font-semibold">
+                                    {dayDetailModal.employee.employeeId} · {dayDetailModal.employee.department} ·{" "}
+                                    <strong className="text-slate-700">
+                                        {moment(dayDetailModal.day.date, "YYYY-MM-DD").format("DD MMM YYYY (ddd)")}
+                                    </strong>
+                                </p>
+                            </div>
+                            <button
+                                onClick={() => setDayDetailModal(null)}
+                                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-xl hover:bg-slate-100"
+                            >
+                                <X className="w-5 h-5" />
+                            </button>
+                        </div>
+
+                        {/* Top Stats */}
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
+                            <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200/70">
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Clock In (IST)</span>
+                                <span className="text-xs font-black text-slate-900 mt-0.5 block">
+                                    {dayDetailModal.day.checkIn ? formatISTTime(dayDetailModal.day.checkIn) : "—"}
+                                </span>
+                            </div>
+                            <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200/70">
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Clock Out (IST)</span>
+                                <span className="text-xs font-black text-slate-900 mt-0.5 block">
+                                    {dayDetailModal.day.checkOut ? formatISTTime(dayDetailModal.day.checkOut) : "—"}
+                                </span>
+                            </div>
+                            <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200/70">
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Work Duration</span>
+                                <span className="text-xs font-black text-primary mt-0.5 block">
+                                    {dayDetailModal.day.workDuration > 0
+                                        ? `${formatDurationShort(dayDetailModal.day.workDuration)} (${dayDetailModal.day.workDuration}m)`
+                                        : "—"}
+                                </span>
+                            </div>
+                            <div
+                                className={`p-3 rounded-2xl border ${
+                                    dayDetailModal.day.totalInactiveMinutes > 0
+                                        ? "bg-rose-50 border-rose-200"
+                                        : "bg-emerald-50 border-emerald-200"
+                                }`}
+                            >
+                                <span className="text-[10px] font-bold text-slate-500 uppercase block">Total Inactive</span>
+                                <span
+                                    className={`text-xs font-black mt-0.5 block ${
+                                        dayDetailModal.day.totalInactiveMinutes > 0 ? "text-rose-700" : "text-emerald-700"
+                                    }`}
+                                >
+                                    {dayDetailModal.day.totalInactiveMinutes > 0
+                                        ? `${formatDurationShort(dayDetailModal.day.totalInactiveMinutes)} (${dayDetailModal.day.inactiveCount}x)`
+                                        : "0 mins"}
+                                </span>
+                            </div>
+                        </div>
+
+                        {/* Inactivity Intervals List (From -> To) */}
+                        <div className="space-y-3">
+                            <div className="flex items-center justify-between">
+                                <h4 className="text-xs font-black uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                                    <AlertTriangle size={14} className="text-rose-600" />
+                                    <span>Inactivity Time Windows (IST)</span>
+                                </h4>
+                                <span className="text-[11px] font-bold text-slate-400">
+                                    {dayDetailModal.day.inactivityIntervals?.length || 0} interval(s)
+                                </span>
+                            </div>
+
+                            {dayDetailModal.day.inactivityIntervals && dayDetailModal.day.inactivityIntervals.length > 0 ? (
+                                <div className="space-y-2.5">
+                                    {dayDetailModal.day.inactivityIntervals.map((interval, idx) => (
+                                        <div
+                                            key={interval._id || idx}
+                                            className="p-3.5 rounded-2xl bg-rose-50/70 border border-rose-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                                        >
+                                            <div>
+                                                <div className="flex items-center gap-2">
+                                                    <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-black">
+                                                        #{idx + 1}
+                                                    </span>
+                                                    <span className="text-xs font-black text-slate-900">
+                                                        {formatISTTime(interval.inactiveFrom)} →{" "}
+                                                        {interval.inactiveTo ? formatISTTime(interval.inactiveTo) : "Ongoing"}
+                                                    </span>
+                                                </div>
+                                                {(interval.resolutionReason || interval.adminNotes) && (
+                                                    <p className="text-[11px] text-slate-600 font-medium mt-1">
+                                                        {interval.resolutionReason}
+                                                        {interval.adminNotes ? ` — Note: ${interval.adminNotes}` : ""}
+                                                    </p>
+                                                )}
+                                            </div>
+                                            <div className="flex items-center gap-2 shrink-0">
+                                                <span className="px-2.5 py-1 rounded-xl bg-white border border-rose-200 text-rose-700 text-[11px] font-black">
+                                                    {interval.durationMinutes} mins
+                                                </span>
+                                                <span
+                                                    className={`px-2 py-1 rounded-xl text-[10px] font-black ${
+                                                        interval.status === "active"
+                                                            ? "bg-rose-600 text-white"
+                                                            : "bg-emerald-100 text-emerald-800"
+                                                    }`}
+                                                >
+                                                    {interval.status === "active" ? "Active" : "Resolved"}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            ) : (
+                                <div className="p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200 text-xs font-bold text-emerald-800 flex items-center gap-2">
+                                    <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                                    <span>No inactivity intervals recorded on this day.</span>
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Authorized Breaks Section (if any) */}
+                        {dayDetailModal.day.breaks && dayDetailModal.day.breaks.length > 0 && (
+                            <div className="mt-5 space-y-2">
+                                <h4 className="text-xs font-black uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                                    <Coffee size={14} className="text-amber-600" />
+                                    <span>Authorized Breaks ({dayDetailModal.day.totalBreakMinutes || 0} mins total)</span>
+                                </h4>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    {dayDetailModal.day.breaks.map((b, i) => (
+                                        <div
+                                            key={b._id || i}
+                                            className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200/80 text-[11px] flex items-center justify-between"
+                                        >
+                                            <div>
+                                                <span className="font-black text-amber-900 capitalize">{b.breakType} Break</span>
+                                                <span className="block text-slate-600 font-semibold">
+                                                    {formatISTTime(b.startTime)} → {b.endTime ? formatISTTime(b.endTime) : "Active"}
+                                                </span>
+                                            </div>
+                                            <span className="font-black text-amber-800">{b.durationMinutes || 0}m</span>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+
+                        <div className="mt-6 flex justify-end">
+                            <button
+                                type="button"
+                                onClick={() => setDayDetailModal(null)}
+                                className="px-5 py-2.5 bg-slate-900 hover:bg-black text-white rounded-xl text-xs font-black transition-all"
+                            >
+                                Close
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Monthly Employee Inactivity Summary Modal */}
+            {monthInactivityModal && (
+                <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-md z-50 flex items-center justify-center p-4 overflow-y-auto">
+                    <div className="bg-white rounded-3xl max-w-2xl w-full p-6 sm:p-8 shadow-2xl border border-slate-100 animate-in zoom-in-95 my-auto max-h-[90vh] overflow-y-auto">
+                        <div className="flex items-start justify-between gap-3 mb-5">
+                            <div>
+                                <span className="text-[10px] uppercase font-black tracking-widest text-rose-600 bg-rose-50 px-2.5 py-1 rounded-full border border-rose-200">
+                                    Monthly Inactivity Breakdown
+                                </span>
+                                <h3 className="text-lg font-black text-slate-900 mt-2">
+                                    {monthInactivityModal.employee.name}
+                                </h3>
+                                <p className="text-xs text-slate-500 font-semibold">
+                                    {monthlyReport?.monthLabel} · Total Inactive:{" "}
+                                    <strong className="text-rose-700">
+                                        {formatDurationShort(monthInactivityModal.summary.totalInactiveMinutes)} (
+                                        {monthInactivityModal.summary.totalInactiveAlerts} alerts)
+                                    </strong>
+                                </p>
+                            </div>
+                            <button
+                                onClick={() => setMonthInactivityModal(null)}
+                                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-xl hover:bg-slate-100"
+                            >
+                                <X className="w-5 h-5" />
+                            </button>
+                        </div>
+
+                        {monthInactivityModal.activeDays.length > 0 ? (
+                            <div className="space-y-3">
+                                {monthInactivityModal.activeDays.map((d) => (
+                                    <div key={d.date} className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2">
+                                        <div className="flex items-center justify-between">
+                                            <span className="text-xs font-black text-slate-900">
+                                                {moment(d.date, "YYYY-MM-DD").format("DD MMM YYYY (ddd)")}
+                                            </span>
+                                            <span className="px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[11px] font-black">
+                                                Total: {d.totalInactiveMinutes} mins
+                                            </span>
+                                        </div>
+                                        <div className="space-y-1.5">
+                                            {d.inactivityIntervals.map((iv, idx) => (
+                                                <div
+                                                    key={iv._id || idx}
+                                                    className="p-2.5 rounded-xl bg-white border border-rose-100 flex items-center justify-between text-[11px]"
+                                                >
+                                                    <span className="font-bold text-slate-800">
+                                                        #{idx + 1}: {formatISTTime(iv.inactiveFrom)} →{" "}
+                                                        {iv.inactiveTo ? formatISTTime(iv.inactiveTo) : "Ongoing"}
+                                                    </span>
+                                                    <span className="font-black text-rose-700">{iv.durationMinutes} mins</span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        ) : (
+                            <div className="p-6 rounded-2xl bg-emerald-50 border border-emerald-200 text-center text-xs font-bold text-emerald-800">
+                                Zero inactivity alerts recorded for {monthInactivityModal.employee.name} in {monthlyReport?.monthLabel}.
+                            </div>
+                        )}
+
+                        <div className="mt-6 flex justify-end">
+                            <button
+                                type="button"
+                                onClick={() => setMonthInactivityModal(null)}
+                                className="px-5 py-2.5 bg-slate-900 hover:bg-black text-white rounded-xl text-xs font-black transition-all"
+                            >
+                                Close
+                            </button>
+                        </div>
                     </div>
                 </div>
             )}

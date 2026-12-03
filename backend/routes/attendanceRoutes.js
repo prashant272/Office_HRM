@@ -9,6 +9,7 @@ const {
     getBreakStatus,
     getMyAttendance,
     getAllAttendance,
+    getMonthlyAttendanceReport,
     getAllSessions,
     requestCorrection,
     getCorrections,
@@ -36,6 +37,7 @@ router.delete("/reset-today/:identifier", protect, admin, resetEmployeeTodayAtte
 router.put("/:id", protect, admin, adminUpdateAttendance);
 router.post("/signout-all", protect, admin, forceSignoutAll);
 router.get("/", protect, admin, getAllAttendance);
+router.get("/monthly-report", protect, admin, getMonthlyAttendanceReport);
 router.get("/sessions", protect, admin, getAllSessions);
 router.get("/corrections", protect, admin, getCorrections);
 router.put("/corrections/:id", protect, admin, reviewCorrection);
