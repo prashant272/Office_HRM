@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import moment from "moment";
 import { toast } from "react-hot-toast";
+import * as XLSX from "xlsx";
 
 const formatIST = (dateStr) => {
     if (!dateStr) return "—";
@@ -243,8 +244,197 @@ const Attendance = () => {
             toast.error("No monthly data to export");
             return;
         }
+        try {
+
+        // Helper to auto-fit column widths so Excel never shows "########"
+        const computeColWidths = (aoa, minWidths = []) => {
+            const colCount = Math.max(...aoa.map((r) => r.length), 0);
+            const widths = [];
+            for (let c = 0; c < colCount; c++) {
+                let maxLen = minWidths[c] || 10;
+                for (let r = 0; r < aoa.length; r++) {
+                    const val = aoa[r]?.[c];
+                    if (val !== null && val !== undefined) {
+                        const len = String(val).length;
+                        if (len > maxLen) maxLen = len;
+                    }
+                }
+                widths.push({ wch: Math.min(maxLen + 3, 42) });
+            }
+            return widths;
+        };
+
+        // Helper to build safe unique Excel worksheet tab names (max 31 chars, no \ / ? * [ ] :)
+        const usedSheetNames = new Set(["employees summary", "daily check-in & out", "monthly matrix"]);
+        const getSafeSheetName = (empName, empId) => {
+            let base = (empName || empId || "Employee")
+                .replace(/[\\/?*[\]:]/g, " ")
+                .replace(/\s+/g, " ")
+                .trim();
+            if (!base) base = "Employee";
+            let candidate = base.slice(0, 31).trim();
+            let counter = 2;
+            while (usedSheetNames.has(candidate.toLowerCase())) {
+                const suffix = ` (${counter})`;
+                candidate = base.slice(0, 31 - suffix.length).trim() + suffix;
+                counter += 1;
+            }
+            usedSheetNames.add(candidate.toLowerCase());
+            return candidate;
+        };
+
+        const wb = XLSX.utils.book_new();
+
+        // ------------------------------------------------------------------
+        // Sheet 1: Employees Summary (All employees' Totals side-by-side)
+        // ------------------------------------------------------------------
+        const summaryHeaders = [
+            "Employee ID",
+            "Name",
+            "Department",
+            "Designation",
+            "Total Present",
+            "Total Late",
+            "Total Half-Day",
+            "Total Absent",
+            "Total Leave",
+            "Weekend Off",
+            "Total Work Time",
+            "Total Work (Mins)",
+            "Total Break (Mins)",
+            "Total Inactivity",
+            "Total Inactivity (Mins)",
+            "Inactivity Alerts",
+        ];
+
+        const grandTotals = {
+            present: 0,
+            late: 0,
+            halfDay: 0,
+            absent: 0,
+            leave: 0,
+            weekend: 0,
+            workMins: 0,
+            breakMins: 0,
+            inactiveMins: 0,
+            alerts: 0,
+        };
+
+        const summaryRows = monthlyReport.report.map((row) => {
+            const s = row.summary;
+            grandTotals.present += s.present;
+            grandTotals.late += s.late;
+            grandTotals.halfDay += s.halfDay;
+            grandTotals.absent += s.absent;
+            grandTotals.leave += s.leave;
+            grandTotals.weekend += s.weekend;
+            grandTotals.workMins += s.totalWorkMinutes;
+            grandTotals.breakMins += s.totalBreakMinutes;
+            grandTotals.inactiveMins += s.totalInactiveMinutes;
+            grandTotals.alerts += s.totalInactiveAlerts;
+
+            return [
+                row.employee.employeeId || "Staff",
+                row.employee.name || "",
+                row.employee.department || "General",
+                row.employee.designation || "Employee",
+                s.present,
+                s.late,
+                s.halfDay,
+                s.absent,
+                s.leave,
+                s.weekend,
+                formatDurationShort(s.totalWorkMinutes),
+                s.totalWorkMinutes,
+                s.totalBreakMinutes,
+                formatDurationShort(s.totalInactiveMinutes),
+                s.totalInactiveMinutes,
+                s.totalInactiveAlerts,
+            ];
+        });
+
+        const summaryAoa = [
+            [`Employees Monthly Attendance & Inactivity Summary - ${monthlyReport.monthLabel}`],
+            [],
+            summaryHeaders,
+            ...summaryRows,
+            [
+                "TOTAL",
+                `${monthlyReport.report.length} Employees`,
+                "",
+                "",
+                grandTotals.present,
+                grandTotals.late,
+                grandTotals.halfDay,
+                grandTotals.absent,
+                grandTotals.leave,
+                grandTotals.weekend,
+                formatDurationShort(grandTotals.workMins),
+                grandTotals.workMins,
+                grandTotals.breakMins,
+                formatDurationShort(grandTotals.inactiveMins),
+                grandTotals.inactiveMins,
+                grandTotals.alerts,
+            ],
+        ];
+        const wsSummary = XLSX.utils.aoa_to_sheet(summaryAoa);
+        wsSummary["!cols"] = computeColWidths(summaryAoa.slice(2), [14, 22, 20, 18, 13, 11, 14, 13, 12, 13, 16, 17, 17, 16, 22, 16]);
+        XLSX.utils.book_append_sheet(wb, wsSummary, "Employees Summary");
+
+        // ------------------------------------------------------------------
+        // Sheet 2: Daily Check-In & Check-Out Logs (Combined filterable log)
+        // ------------------------------------------------------------------
+        const detailHeaders = [
+            "Date",
+            "Day",
+            "Employee ID",
+            "Name",
+            "Department",
+            "Status",
+            "Check-In (IST)",
+            "Check-Out (IST)",
+            "Work Duration (Mins)",
+            "Break (Mins)",
+            "Inactive (Mins)",
+        ];
+        const detailRows = [];
+        monthlyReport.report.forEach((row) => {
+            row.days.forEach((d) => {
+                if (d.status === "Upcoming") return;
+                const formattedDate = moment(d.date, "YYYY-MM-DD").format("DD MMM YYYY");
+                const inTime = d.checkIn ? moment(d.checkIn).utcOffset("+05:30").format("hh:mm:ss A") : "—";
+                const outTime = d.checkOut ? moment(d.checkOut).utcOffset("+05:30").format("hh:mm:ss A") : "—";
+                detailRows.push([
+                    formattedDate,
+                    d.weekday,
+                    row.employee.employeeId || "Staff",
+                    row.employee.name || "",
+                    row.employee.department || "General",
+                    d.status,
+                    inTime,
+                    outTime,
+                    d.workDuration || 0,
+                    d.totalBreakMinutes || 0,
+                    d.totalInactiveMinutes || 0,
+                ]);
+            });
+        });
+
+        const detailAoa = [
+            [`Daily Check-In / Check-Out Logs - ${monthlyReport.monthLabel}`],
+            [],
+            detailHeaders,
+            ...detailRows,
+        ];
+        const wsDaily = XLSX.utils.aoa_to_sheet(detailAoa);
+        wsDaily["!cols"] = computeColWidths(detailAoa.slice(2), [15, 8, 14, 24, 24, 12, 16, 16, 20, 14, 16]);
+        XLSX.utils.book_append_sheet(wb, wsDaily, "Daily Check-In & Out");
+
+        // ------------------------------------------------------------------
+        // Sheet 3: Monthly Matrix (Calendar grid)
+        // ------------------------------------------------------------------
         const dayHeaders = monthlyReport.daysHeader.map((d) => `${String(d.day).padStart(2, "0")} ${d.weekday}`);
-        const headers = [
+        const matrixHeaders = [
             "Employee ID",
             "Name",
             "Department",
@@ -257,7 +447,7 @@ const Attendance = () => {
             "Total Inactive (Mins)",
             ...dayHeaders,
         ];
-        const rows = monthlyReport.report.map((row) => {
+        const matrixRows = monthlyReport.report.map((row) => {
             const dayCells = row.days.map((d) => {
                 const code =
                     d.status === "Present"
@@ -273,12 +463,23 @@ const Attendance = () => {
                         : d.status === "Weekend"
                         ? "WO"
                         : "-";
-                return d.totalInactiveMinutes > 0 ? `"${code} (${d.totalInactiveMinutes}m inactive)"` : code;
+
+                const parts = [code];
+                if (d.checkIn || d.checkOut) {
+                    const inTime = d.checkIn ? moment(d.checkIn).utcOffset("+05:30").format("hh:mm A") : "--";
+                    const outTime = d.checkOut ? moment(d.checkOut).utcOffset("+05:30").format("hh:mm A") : "--";
+                    parts.push(`In: ${inTime}`);
+                    parts.push(`Out: ${outTime}`);
+                }
+                if (d.totalInactiveMinutes > 0) {
+                    parts.push(`Inactive: ${d.totalInactiveMinutes}m`);
+                }
+                return parts.join(" | ");
             });
             return [
-                `"${row.employee.employeeId}"`,
-                `"${row.employee.name}"`,
-                `"${row.employee.department}"`,
+                row.employee.employeeId || "Staff",
+                row.employee.name || "",
+                row.employee.department || "General",
                 row.summary.present,
                 row.summary.late,
                 row.summary.halfDay,
@@ -287,16 +488,115 @@ const Attendance = () => {
                 row.summary.totalWorkMinutes,
                 row.summary.totalInactiveMinutes,
                 ...dayCells,
-            ].join(",");
+            ];
         });
-        const csvContent = [headers.join(","), ...rows].join("\n");
-        const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = `monthly_attendance_${monthlyReport.month}.csv`;
-        link.click();
-        URL.revokeObjectURL(url);
+
+        const matrixAoa = [
+            [`Monthly Attendance Matrix - ${monthlyReport.monthLabel}`],
+            [],
+            matrixHeaders,
+            ...matrixRows,
+        ];
+        const wsMatrix = XLSX.utils.aoa_to_sheet(matrixAoa);
+        wsMatrix["!cols"] = computeColWidths(matrixAoa.slice(2), [14, 22, 20, 10, 8, 10, 9, 8, 18, 20]);
+        XLSX.utils.book_append_sheet(wb, wsMatrix, "Monthly Matrix");
+
+        // ------------------------------------------------------------------
+        // Separate Sheet per Employee (Profile + Totals + Full Month Day-by-Day)
+        // ------------------------------------------------------------------
+        monthlyReport.report.forEach((row) => {
+            const emp = row.employee;
+            const s = row.summary;
+            const sheetName = getSafeSheetName(emp.name, emp.employeeId);
+
+            const empDailyHeaders = [
+                "Date",
+                "Day",
+                "Status",
+                "Check-In (IST)",
+                "Check-Out (IST)",
+                "Work Duration",
+                "Work (Mins)",
+                "Break (Mins)",
+                "Inactive (Mins)",
+            ];
+
+            const empDailyRows = row.days.map((d) => {
+                const formattedDate = moment(d.date, "YYYY-MM-DD").format("DD MMM YYYY");
+                const inTime = d.checkIn ? moment(d.checkIn).utcOffset("+05:30").format("hh:mm:ss A") : "—";
+                const outTime = d.checkOut ? moment(d.checkOut).utcOffset("+05:30").format("hh:mm:ss A") : "—";
+                const workDisplay = d.workDuration > 0 ? formatDurationShort(d.workDuration) : "—";
+
+                return [
+                    formattedDate,
+                    d.weekday,
+                    d.status,
+                    inTime,
+                    outTime,
+                    workDisplay,
+                    d.workDuration || 0,
+                    d.totalBreakMinutes || 0,
+                    d.totalInactiveMinutes || 0,
+                ];
+            });
+
+            const empAoa = [
+                [`EMPLOYEE ATTENDANCE & INACTIVITY REPORT - ${monthlyReport.monthLabel.toUpperCase()}`],
+                [],
+                ["Employee Name", emp.name || "", "Employee ID", emp.employeeId || "Staff"],
+                ["Department", emp.department || "General", "Designation", emp.designation || "Employee"],
+                [],
+                ["MONTHLY SUMMARY TOTALS"],
+                [
+                    "Total Present",
+                    "Total Late",
+                    "Total Half-Day",
+                    "Total Absent",
+                    "Total Leave",
+                    "Weekend Off",
+                    "Total Work Time",
+                    "Total Break (Mins)",
+                    "Total Inactivity",
+                ],
+                [
+                    s.present,
+                    s.late,
+                    s.halfDay,
+                    s.absent,
+                    s.leave,
+                    s.weekend,
+                    `${formatDurationShort(s.totalWorkMinutes)} (${s.totalWorkMinutes}m)`,
+                    s.totalBreakMinutes,
+                    `${formatDurationShort(s.totalInactiveMinutes)} (${s.totalInactiveMinutes}m / ${s.totalInactiveAlerts} alerts)`,
+                ],
+                [],
+                ["DAY-BY-DAY ATTENDANCE DETAILS"],
+                empDailyHeaders,
+                ...empDailyRows,
+                [
+                    "TOTAL",
+                    `${monthlyReport.daysInMonth} Days`,
+                    `P:${s.present} | L:${s.late} | HD:${s.halfDay} | A:${s.absent} | LV:${s.leave}`,
+                    "—",
+                    "—",
+                    formatDurationShort(s.totalWorkMinutes),
+                    s.totalWorkMinutes,
+                    s.totalBreakMinutes,
+                    s.totalInactiveMinutes,
+                ],
+            ];
+
+            const wsEmp = XLSX.utils.aoa_to_sheet(empAoa);
+            wsEmp["!cols"] = computeColWidths(empAoa.slice(6), [16, 12, 24, 16, 16, 16, 18, 16, 22]);
+            XLSX.utils.book_append_sheet(wb, wsEmp, sheetName);
+        });
+
+        XLSX.writeFile(wb, `monthly_attendance_${monthlyReport.month}.xlsx`);
+        toast.success(`Downloaded monthly_attendance_${monthlyReport.month}.xlsx with ${monthlyReport.report.length} employee sheets!`);
+        } catch (err) {
+            console.error("Excel export error:", err);
+            toast.error(`Failed to export Excel: ${err?.message || "Unknown error"}`);
+        }
     };
 
     if (loading && attendanceData.length === 0) {
@@ -700,7 +1000,7 @@ const Attendance = () => {
                             className="px-5 py-2.5 bg-slate-900 hover:bg-black text-white rounded-xl text-xs font-black flex items-center justify-center space-x-2 shadow-sm transition-all shrink-0"
                         >
                             <Download size={14} />
-                            <span>Export Monthly CSV</span>
+                            <span>Export Excel (.xlsx)</span>
                         </button>
                     </div>
 
